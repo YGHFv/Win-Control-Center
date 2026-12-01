@@ -2,5 +2,7 @@ node_modules
 target
 src-tauri/target
 dist
+.svelte-kit/
+build/
 .DS_Store
 *.log

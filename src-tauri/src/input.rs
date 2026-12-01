@@ -21,12 +21,12 @@ pub fn get_mouse_sensitivity() -> Result<u32> {
 pub fn set_mouse_sensitivity(val: u32) -> Result<()> {
     let val = val.clamp(1, 20);
     unsafe {
-        let _ = SystemParametersInfoA(
+        SystemParametersInfoA(
             SPI_SETMOUSESPEED,
             0,
             Some(val as *mut c_void),
             SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
-        );
+        )?;
         Ok(())
     }
 }

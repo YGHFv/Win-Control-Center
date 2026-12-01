@@ -1,17 +1,19 @@
 mod audio;
 mod display;
 mod input;
+mod placement;
+mod shortcut;
+mod single_instance;
 
 #[cfg(target_os = "windows")]
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 use tauri::window::Color;
 use tauri::{
     image::Image,
-    menu::{CheckMenuItem, Menu, MenuItem, Submenu},
-    tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Emitter, Manager, Theme, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 #[cfg(target_os = "windows")]
@@ -43,12 +45,12 @@ const ICON_BLACK_BYTES: &[u8] = include_bytes!("../icons/icon_black.png");
 const TRAY_MENU_WIDTH: f64 = 192.0;
 const TRAY_MENU_COMPACT_EXPANDED_WIDTH: f64 = 390.0;
 const TRAY_MENU_DEVICE_EXPANDED_WIDTH: f64 = 460.0;
-const TRAY_MENU_HEIGHT: f64 = 286.0;
+const TRAY_MENU_HEIGHT: f64 = 326.0;
 const TRAY_MENU_EXPANDED_HEIGHT: f64 = 340.0;
 
 fn tray_menu_expanded_width(submenu: Option<&str>) -> f64 {
     match submenu {
-        Some("playback") | Some("recording") => TRAY_MENU_DEVICE_EXPANDED_WIDTH,
+        Some("playback") | Some("recording") | Some("shortcut") => TRAY_MENU_DEVICE_EXPANDED_WIDTH,
         Some(_) => TRAY_MENU_COMPACT_EXPANDED_WIDTH,
         None => TRAY_MENU_WIDTH,
     }
@@ -77,14 +79,6 @@ pub enum BlurStyle {
     Blur,
 }
 
-#[derive(Clone, PartialEq)]
-struct LastTrayState {
-    out_devs: Vec<audio::AudioDevice>,
-    in_devs: Vec<audio::AudioDevice>,
-    autostart: bool,
-    blur_style: BlurStyle,
-}
-
 pub struct AppState {
     pub is_visible: AtomicBool,
     pub last_blur: AtomicU64,
@@ -92,7 +86,7 @@ pub struct AppState {
     pub height_cache: Mutex<f64>,
     pub blur_style: Mutex<BlurStyle>,
 
-    last_tray_state: Mutex<Option<LastTrayState>>,
+    anchor: Mutex<Option<placement::Rect>>,
     tray: Mutex<Option<tauri::tray::TrayIcon>>,
 }
 
@@ -110,6 +104,7 @@ struct TrayMenuState {
     autostart: bool,
     blur_style: String,
     controls: PanelVisibility,
+    shortcut: shortcut::Status,
 }
 
 #[derive(Clone, Copy, PartialEq, serde::Serialize)]
@@ -193,110 +188,79 @@ fn set_panel_visibility_value(key: &str, enabled: bool) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
-// --- Async Setter Commands (Non-blocking) ---
-
+// Every write acknowledges the actual Windows operation, not just enqueueing it.
 #[tauri::command]
-fn set_system_volume(state: tauri::State<audio::AudioState>, vol: f32) {
-    let _ = state.tx.send(audio::AudioRequest::SetMasterVolume(vol));
+async fn set_system_volume(
+    state: tauri::State<'_, audio::AudioState>,
+    vol: f32,
+) -> Result<(), String> {
+    state.mutate(audio::AudioMutation::MasterVolume(vol)).await
 }
-
 #[tauri::command]
-fn set_mic_volume(state: tauri::State<audio::AudioState>, vol: f32) {
-    let _ = state.tx.send(audio::AudioRequest::SetMicVolume(vol));
+async fn set_mic_volume(
+    state: tauri::State<'_, audio::AudioState>,
+    vol: f32,
+) -> Result<(), String> {
+    state.mutate(audio::AudioMutation::MicVolume(vol)).await
 }
-
 #[tauri::command]
-fn set_app_volume(state: tauri::State<audio::AudioState>, pid: u32, vol: f32) {
-    let _ = state.tx.send(audio::AudioRequest::SetAppVolume(pid, vol));
+async fn set_app_volume(
+    state: tauri::State<'_, audio::AudioState>,
+    id: String,
+    vol: f32,
+) -> Result<(), String> {
+    state.mutate(audio::AudioMutation::AppVolume(id, vol)).await
 }
-
 #[tauri::command]
-fn set_app_mute(state: tauri::State<audio::AudioState>, pid: u32, mute: bool) {
-    let _ = state.tx.send(audio::AudioRequest::SetAppMute(pid, mute));
+async fn set_app_mute(
+    state: tauri::State<'_, audio::AudioState>,
+    id: String,
+    mute: bool,
+) -> Result<(), String> {
+    state.mutate(audio::AudioMutation::AppMute(id, mute)).await
 }
-
 #[tauri::command]
-fn set_system_mute(state: tauri::State<audio::AudioState>, mute: bool) {
-    let _ = state.tx.send(audio::AudioRequest::SetMasterMute(mute));
+async fn set_system_mute(
+    state: tauri::State<'_, audio::AudioState>,
+    mute: bool,
+) -> Result<(), String> {
+    state.mutate(audio::AudioMutation::MasterMute(mute)).await
 }
-
 #[tauri::command]
-fn set_mic_mute(state: tauri::State<audio::AudioState>, mute: bool) {
-    let _ = state.tx.send(audio::AudioRequest::SetMicMute(mute));
+async fn set_mic_mute(
+    state: tauri::State<'_, audio::AudioState>,
+    mute: bool,
+) -> Result<(), String> {
+    state.mutate(audio::AudioMutation::MicMute(mute)).await
 }
-
-// --- Getter Commands (Using Request/Response) ---
-
 #[tauri::command]
 async fn get_system_volume(
     state: tauri::State<'_, audio::AudioState>,
 ) -> Result<(f32, bool), String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    state
-        .tx
-        .send(audio::AudioRequest::GetMasterVolume(tx))
-        .map_err(|e| e.to_string())?;
-    rx.await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    state.request(audio::AudioRequest::GetMasterVolume).await
 }
-
 #[tauri::command]
 async fn get_mic_volume(state: tauri::State<'_, audio::AudioState>) -> Result<(f32, bool), String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    state
-        .tx
-        .send(audio::AudioRequest::GetMicVolume(tx))
-        .map_err(|e| e.to_string())?;
-    rx.await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    state.request(audio::AudioRequest::GetMicVolume).await
 }
-
 #[tauri::command]
 async fn get_app_volumes(
     state: tauri::State<'_, audio::AudioState>,
 ) -> Result<Vec<audio::AppVolume>, String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    state
-        .tx
-        .send(audio::AudioRequest::GetAppVolumes(tx))
-        .map_err(|e| e.to_string())?;
-    rx.await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| e.to_string())
+    state.request(audio::AudioRequest::GetAppVolumes).await
 }
 
 #[tauri::command]
 fn reapply_effects(window: tauri::WebviewWindow) {
     #[cfg(target_os = "windows")]
     {
-        println!("Manually re-applying effects with DWM Kick...");
         let app_state = window.state::<AppState>();
         let should_restore_alpha = app_state.is_visible.load(Ordering::SeqCst);
         let _ = set_window_alpha(&window, 0);
 
-        // 1. Force Resize (Kick DWM composition)
-        let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize {
-            width: 361.0,
-            height: 400.0,
-        }));
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize {
-            width: 360.0,
-            height: 400.0,
-        }));
-
-        // 2. Toggle Shadow (Reset border rendering)
-        let _ = window.set_shadow(false);
-        std::thread::sleep(std::time::Duration::from_millis(10));
-        let _ = window.set_shadow(true);
-
-        // 3. Apply Effect (Mica Alt Custom)
-        // Note: apply_window_effect takes &WebviewWindow.
+        // Preserve the measured content size when changing material.
         apply_window_effect(&window);
 
-        // 4. Clear Background (CRITICAL: Must happen after Mica Alt)
         let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
         if should_restore_alpha {
             std::thread::sleep(std::time::Duration::from_millis(35));
@@ -375,9 +339,7 @@ fn apply_window_effect(window: &WebviewWindow) {
         BlurStyle::Acrylic => {
             apply_acrylic(window, Some(acrylic_tint)).map_err(|e| format!("{:?}", e))
         }
-        BlurStyle::Blur => {
-            apply_blur(window, Some(blur_tint)).map_err(|e| format!("{:?}", e))
-        }
+        BlurStyle::Blur => apply_blur(window, Some(blur_tint)).map_err(|e| format!("{:?}", e)),
     };
 
     if let Err(e) = res {
@@ -394,7 +356,6 @@ fn apply_window_effect(window: &WebviewWindow) {
     let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
 }
 
-#[cfg(target_os = "windows")]
 #[cfg(target_os = "windows")]
 fn reset_mica_custom(window: &WebviewWindow) -> Result<(), String> {
     let handle = window.window_handle().map_err(|e| e.to_string())?;
@@ -464,13 +425,13 @@ async fn set_monitor_brightness(
 }
 
 #[tauri::command]
-fn get_mouse_speed() -> u32 {
-    input::get_mouse_sensitivity().unwrap_or(10)
+fn get_mouse_speed() -> Result<u32, String> {
+    input::get_mouse_sensitivity().map_err(|e| e.to_string())
 }
 
 #[tauri::command]
-fn set_mouse_speed(val: u32) {
-    let _ = input::set_mouse_sensitivity(val);
+fn set_mouse_speed(val: u32) -> Result<(), String> {
+    input::set_mouse_sensitivity(val).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -478,29 +439,17 @@ fn get_panel_visibility() -> PanelVisibility {
     read_panel_visibility()
 }
 
-async fn get_audio_devices(
-    app: &tauri::AppHandle,
-) -> (Vec<audio::AudioDevice>, Vec<audio::AudioDevice>) {
-    let audio_state = app.state::<audio::AudioState>();
-
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let _ = audio_state
-        .tx
-        .send(audio::AudioRequest::GetPlaybackDevices(tx));
-    let playback = rx.await.ok().and_then(|r| r.ok()).unwrap_or_default();
-
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let _ = audio_state
-        .tx
-        .send(audio::AudioRequest::GetCaptureDevices(tx));
-    let recording = rx.await.ok().and_then(|r| r.ok()).unwrap_or_default();
-
-    (playback, recording)
-}
-
 #[tauri::command]
 async fn get_tray_menu_state(app: tauri::AppHandle) -> Result<TrayMenuState, String> {
-    let (playback, recording) = get_audio_devices(&app).await;
+    let audio = app.state::<audio::AudioState>();
+    let playback = audio
+        .request(audio::AudioRequest::GetPlaybackDevices)
+        .await
+        .unwrap_or_default();
+    let recording = audio
+        .request(audio::AudioRequest::GetCaptureDevices)
+        .await
+        .unwrap_or_default();
     let app_state = app.state::<AppState>();
     let current_style = *app_state.blur_style.lock().unwrap();
 
@@ -524,7 +473,16 @@ async fn get_tray_menu_state(app: tauri::AppHandle) -> Result<TrayMenuState, Str
         autostart: get_autostart(),
         blur_style: blur_style_key(current_style).to_string(),
         controls: read_panel_visibility(),
+        shortcut: app.state::<shortcut::ShortcutState>().status(),
     })
+}
+
+#[tauri::command]
+async fn set_shortcut(
+    app: tauri::AppHandle,
+    settings: shortcut::Settings,
+) -> Result<shortcut::Status, String> {
+    app.state::<shortcut::ShortcutState>().set(settings).await
 }
 
 #[tauri::command]
@@ -541,21 +499,10 @@ async fn tray_menu_action(
             let current = get_autostart();
             set_autostart(!current)?;
         }
-        "playback" => {
-            if let Some(device_id) = value {
-                let state = app.state::<audio::AudioState>();
-                let _ = state
-                    .tx
-                    .send(audio::AudioRequest::SetDefaultDevice(device_id));
-            }
-        }
-        "recording" => {
-            if let Some(device_id) = value {
-                let state = app.state::<audio::AudioState>();
-                let _ = state
-                    .tx
-                    .send(audio::AudioRequest::SetDefaultDevice(device_id));
-            }
+        "playback" | "recording" => {
+            let device_id = value.ok_or("缺少音频设备 ID")?;
+            let switch = app.state::<audio::DeviceSwitch>();
+            switch.set_default(device_id, action == "recording").await?;
         }
         "style" => {
             let style_key = value.unwrap_or_else(|| "mica_alt".to_string());
@@ -567,14 +514,14 @@ async fn tray_menu_action(
                 _ => BlurStyle::MicaAlt,
             };
 
+            set_saved_blur_style(new_style)?;
             {
                 let state = app.state::<AppState>();
                 *state.blur_style.lock().unwrap() = new_style;
             }
-            set_saved_blur_style(new_style);
 
             if let Some(window) = app.get_webview_window("main") {
-                reapply_effects(window);
+                let _ = app.run_on_main_thread(move || reapply_effects(window));
             }
         }
         "control" => {
@@ -587,7 +534,7 @@ async fn tray_menu_action(
                 let _ = app.emit("panel-visibility-changed", next_visibility);
             }
         }
-        _ => {}
+        _ => return Err("未知菜单操作".into()),
     }
 
     if action != "control" {
@@ -600,40 +547,31 @@ async fn tray_menu_action(
 }
 
 #[tauri::command]
-fn set_tray_menu_expanded(app: tauri::AppHandle, expanded: bool, submenu: Option<String>) {
+fn set_tray_menu_expanded(
+    app: tauri::AppHandle,
+    expanded: bool,
+    submenu: Option<String>,
+) -> Result<(), String> {
     if let Some(window) = app.get_webview_window("tray-menu") {
-        let scale_factor = window.scale_factor().unwrap_or(1.0);
-        let Ok(pos) = window.outer_position() else {
-            return;
-        };
-        let Ok(size) = window.outer_size() else {
-            return;
-        };
-
-        let width = if expanded {
-            tray_menu_expanded_width(submenu.as_deref())
-        } else {
-            TRAY_MENU_WIDTH
-        };
-        let height = if expanded {
-            TRAY_MENU_EXPANDED_HEIGHT
-        } else {
-            TRAY_MENU_HEIGHT
-        };
-        let new_height = (height * scale_factor).round() as i32;
-        let bottom = pos.y + size.height as i32;
-
-        let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize {
-            width,
-            height,
-        }));
-        let _ = window.set_position(tauri::Position::Physical(
-            tauri::PhysicalPosition {
-                x: pos.x,
-                y: bottom - new_height,
-            },
-        ));
+        let anchor = *app.state::<AppState>().anchor.lock().unwrap();
+        if let Some(anchor) = anchor {
+            placement::place_menu(
+                &window,
+                anchor,
+                if expanded {
+                    tray_menu_expanded_width(submenu.as_deref())
+                } else {
+                    TRAY_MENU_WIDTH
+                },
+                if expanded {
+                    TRAY_MENU_EXPANDED_HEIGHT
+                } else {
+                    TRAY_MENU_HEIGHT
+                },
+            )?;
+        }
     }
+    Ok(())
 }
 
 #[tauri::command]
@@ -644,46 +582,88 @@ fn hide_tray_menu(app: tauri::AppHandle) {
 }
 
 #[tauri::command]
-async fn resize_window(app: tauri::AppHandle, height: f64) {
+fn get_panel_active(app: tauri::AppHandle) -> bool {
+    app.state::<AppState>().is_visible.load(Ordering::SeqCst)
+}
+
+#[tauri::command]
+fn resize_window(app: tauri::AppHandle, height: f64) -> Result<(), String> {
+    if !height.is_finite() || !(1.0..=100_000.0).contains(&height) {
+        return Err("无效窗口高度".into());
+    }
     let state = app.state::<AppState>();
-    let mut cache = state.height_cache.lock().unwrap();
-    let old_cache = *cache;
-    *cache = height;
+    let changed = {
+        let mut cached = state.height_cache.lock().unwrap();
+        let changed = (*cached - height).abs() >= 1.0;
+        *cached = height;
+        changed
+    };
+    let anchor = *state.anchor.lock().unwrap();
+    if changed && state.is_visible.load(Ordering::SeqCst) {
+        if let (Some(window), Some(anchor)) = (app.get_webview_window("main"), anchor) {
+            placement::place(&window, anchor, 360.0, height)?;
+        }
+    }
+    Ok(())
+}
 
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1000
+}
+
+fn hide_panel(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    state.is_visible.store(false, Ordering::SeqCst);
+    state.last_blur.store(monotonic_ms(), Ordering::SeqCst);
     if let Some(window) = app.get_webview_window("main") {
-        let is_visible = state.is_visible.load(Ordering::SeqCst);
-        if is_visible {
-            // Only reposition if change is significant (> 2px) to avoid micro-jitters
-            if (height - old_cache).abs() > 2.0 {
-                let old_size = window.outer_size().unwrap_or_default();
-                let scale_factor = window.scale_factor().unwrap_or(1.0);
-                let new_height_phys = (height * scale_factor) as i32;
-                let pos = window.outer_position().unwrap_or_default();
+        let _ = set_window_alpha(&window, 0);
+        let _ = window.set_position(tauri::PhysicalPosition::new(-32000, -32000));
+    }
+    let _ = app.emit_to("main", "panel-active-changed", false);
+}
 
-                let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize {
-                    width: 360.0,
-                    height,
-                }));
+fn show_panel(app: &tauri::AppHandle, anchor: placement::Rect) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let window = app.get_webview_window("main").ok_or("面板窗口不可用")?;
+    let height = *state.height_cache.lock().unwrap();
+    placement::place(&window, anchor, 360.0, height)?;
+    *state.anchor.lock().unwrap() = Some(anchor);
+    state.last_show.store(monotonic_ms(), Ordering::SeqCst);
+    state.is_visible.store(true, Ordering::SeqCst);
+    let _ = window.set_focus();
+    set_window_alpha(&window, 255)?;
+    let _ = app.emit_to("main", "panel-active-changed", true);
+    Ok(())
+}
 
-                let diff = new_height_phys - old_size.height as i32;
-                let _ = window.set_position(tauri::Position::Physical(
-                    tauri::PhysicalPosition {
-                        x: pos.x,
-                        y: pos.y - diff,
-                    },
-                ));
-            } else {
-                // Near-zero change, just ensure size is synced without heavy movement
-                // let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize {
-                //     width: 360.0,
-                //     height,
-                // }));
-            }
-        } else {
-            // let _ = window.set_size(tauri::Size::Logical(tauri::LogicalSize {
-            //     width: 360.0,
-            //     height,
-            // }));
+fn toggle_shortcut_panel(app: &tauri::AppHandle, generation: u64) {
+    if !app
+        .state::<shortcut::ShortcutState>()
+        .is_current(generation)
+    {
+        return;
+    }
+    if let Some(menu) = app.get_webview_window("tray-menu") {
+        let _ = menu.hide();
+    }
+    let state = app.state::<AppState>();
+    if state.is_visible.load(Ordering::SeqCst) {
+        hide_panel(app);
+        return;
+    }
+    let scale = app
+        .get_webview_window("main")
+        .and_then(|w| w.scale_factor().ok())
+        .unwrap_or(1.0);
+    let anchor = app
+        .tray_by_id("main")
+        .and_then(|t| t.rect().ok().flatten())
+        .map(|rect| placement::Rect::from_tray(rect, scale))
+        .or_else(|| *state.anchor.lock().unwrap());
+    if let Some(anchor) = anchor {
+        if let Err(error) = show_panel(app, anchor) {
+            eprintln!("快捷键显示面板失败：{error}");
         }
     }
 }
@@ -708,10 +688,20 @@ fn update_tray_icon_for_theme(app: &tauri::AppHandle, theme: Theme) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // Keep the guard alive until the event loop returns. Duplicate launches
+    // exit before creating WebViews, tray icons or hardware worker threads.
+    let _instance = match single_instance::InstanceGuard::acquire() {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return,
+        Err(error) => {
+            eprintln!("无法检查应用实例：{error}");
+            std::process::exit(1);
+        }
+    };
     tauri::Builder::default()
         .setup(|app| {
-            let app_cache = Arc::new(audio::AppCache::new());
-            app.manage(audio::AudioState::new(app_cache.clone()));
+            app.manage(audio::AudioState::new());
+            app.manage(audio::DeviceSwitch::default());
             app.manage(display::BrightnessState::default());
 
             app.manage(AppState {
@@ -720,7 +710,7 @@ pub fn run() {
                 last_show: AtomicU64::new(0),
                 height_cache: Mutex::new(400.0),
                 blur_style: Mutex::new(get_saved_blur_style()),
-                last_tray_state: Mutex::new(None),
+                anchor: Mutex::new(None),
                 tray: Mutex::new(None),
             });
 
@@ -734,12 +724,10 @@ pub fn run() {
             // CRITICAL: Explicitly clear background color to ensure transparency
             let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
             let _ = set_window_alpha(&window, 0);
-            let _ = window.set_position(tauri::Position::Physical(
-                tauri::PhysicalPosition {
-                    x: -32000,
-                    y: -32000,
-                },
-            ));
+            let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition {
+                x: -32000,
+                y: -32000,
+            }));
             let _ = window.show();
 
             #[cfg(target_os = "windows")]
@@ -760,22 +748,19 @@ pub fn run() {
                 });
             }
 
-            let tray_menu_window = WebviewWindowBuilder::new(
-                app,
-                "tray-menu",
-                WebviewUrl::App("/#menu".into()),
-            )
-            .title("")
-            .inner_size(TRAY_MENU_WIDTH, TRAY_MENU_HEIGHT)
-            .decorations(false)
-            .transparent(true)
-            .background_color(Color(0, 0, 0, 0))
-            .resizable(false)
-            .visible(false)
-            .always_on_top(true)
-            .shadow(false)
-            .skip_taskbar(true)
-            .build()?;
+            let tray_menu_window =
+                WebviewWindowBuilder::new(app, "tray-menu", WebviewUrl::App("/#menu".into()))
+                    .title("")
+                    .inner_size(TRAY_MENU_WIDTH, TRAY_MENU_HEIGHT)
+                    .decorations(false)
+                    .transparent(true)
+                    .background_color(Color(0, 0, 0, 0))
+                    .resizable(false)
+                    .visible(false)
+                    .always_on_top(true)
+                    .shadow(false)
+                    .skip_taskbar(true)
+                    .build()?;
             let _ = tray_menu_window.set_background_color(Some(Color(0, 0, 0, 0)));
 
             // Initial theme from registry (more reliable than window.theme() at start)
@@ -795,203 +780,65 @@ pub fn run() {
                 .icon(initial_icon)
                 .tooltip("Win Control Center")
                 .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| {
-                    let id_str = event.id().as_ref();
-                    println!("Tray menu click: {}", id_str);
-                    if id_str == "quit" {
-                        app.exit(0);
-                    } else if id_str == "autostart" {
-                        let current = get_autostart();
-                        let _ = set_autostart(!current);
-                    } else if let Some(dev_id) = id_str.strip_prefix("out:") {
-                        println!("Switching Playback to: {}", dev_id);
-                        let state = app.state::<audio::AudioState>();
-                        let _ = state
-                            .tx
-                            .send(audio::AudioRequest::SetDefaultDevice(dev_id.to_string()));
-
-                        // Trigger immediate update
-                        let h = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-                            update_tray_menu(&h).await;
-                        });
-                    } else if let Some(style_str) = id_str.strip_prefix("style:") {
-                        let new_style = match style_str {
-                            "mica" => BlurStyle::Mica,
-                            "mica_alt" => BlurStyle::MicaAlt,
-                            "acrylic" => BlurStyle::Acrylic,
-                            _ => BlurStyle::Blur,
-                        };
-                        {
-                            let state = app.state::<AppState>();
-                            *state.blur_style.lock().unwrap() = new_style;
-                        }
-                        set_saved_blur_style(new_style);
-                        println!("Switched Blur Style to: {:?}", new_style);
-
-                        // Re-apply immediate
-                        if let Some(window) = app.get_webview_window("main") {
-                            reapply_effects(window);
-                        }
-
-                        // Trigger menu update check
-                        let h = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            update_tray_menu(&h).await;
-                        });
-                    } else if let Some(dev_id) = id_str.strip_prefix("in:") {
-                        println!("Switching Recording to: {}", dev_id);
-                        let state = app.state::<audio::AudioState>();
-                        let _ = state
-                            .tx
-                            .send(audio::AudioRequest::SetDefaultDevice(dev_id.to_string()));
-
-                        // Trigger immediate update
-                        let h = app.clone();
-                        tauri::async_runtime::spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-                            update_tray_menu(&h).await;
-                        });
-                    }
-                })
                 .on_tray_icon_event(|tray, event| {
-                    match event {
-                        TrayIconEvent::Click {
-                            button: MouseButton::Right,
-                            rect,
-                            ..
-                        } => {
-                            let app = tray.app_handle();
-                            if let Some(menu_window) = app.get_webview_window("tray-menu") {
-                                let scale_factor = menu_window.scale_factor().unwrap_or(1.0);
-                                let (tx, ty) = match rect.position {
-                                    tauri::Position::Physical(p) => (p.x, p.y),
-                                    tauri::Position::Logical(l) => (
-                                        (l.x * scale_factor) as i32,
-                                        (l.y * scale_factor) as i32,
-                                    ),
-                                };
-                                let tw = match rect.size {
-                                    tauri::Size::Physical(s) => s.width,
-                                    tauri::Size::Logical(l) => (l.width * scale_factor) as u32,
-                                };
-
-                                let menu_width = (TRAY_MENU_WIDTH * scale_factor) as i32;
-                                let max_expanded_width =
-                                    (TRAY_MENU_DEVICE_EXPANDED_WIDTH * scale_factor) as i32;
-                                let height = (TRAY_MENU_HEIGHT * scale_factor) as i32;
-                                let mut x = tx + (tw as i32 / 2) - menu_width + 24;
-                                let y = ty - height - 10;
-
-                                if let Ok(Some(monitor)) = menu_window.current_monitor() {
-                                    let monitor_pos = monitor.position();
-                                    let monitor_size = monitor.size();
-                                    let min_x = monitor_pos.x + 8;
-                                    let max_x = monitor_pos.x + monitor_size.width as i32
-                                        - max_expanded_width
-                                        - 8;
-                                    x = x.clamp(min_x, max_x.max(min_x));
-                                }
-
-                                let _ = menu_window.set_size(tauri::Size::Logical(
-                                    tauri::LogicalSize {
-                                        width: TRAY_MENU_WIDTH,
-                                        height: TRAY_MENU_HEIGHT,
-                                    },
-                                ));
-                                let _ = menu_window.set_position(tauri::Position::Physical(
-                                    tauri::PhysicalPosition { x, y },
-                                ));
-                                let _ = menu_window.set_background_color(Some(Color(0, 0, 0, 0)));
-                                let _ = menu_window.show();
-                                let _ = menu_window.set_focus();
-                            }
-                        }
-                        TrayIconEvent::Click {
-                            button: MouseButton::Left,
-                            rect,
-                            ..
-                        }
-                        | TrayIconEvent::DoubleClick {
-                            button: MouseButton::Left,
-                            rect,
-                            ..
-                        } => {
-                            let app = tray.app_handle();
-                            let state = app.state::<AppState>();
-                            let now = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .unwrap()
-                                .as_millis() as u64;
-
-                            if let Some(window) = app.get_webview_window("main") {
-                                let is_panel_visible = state.is_visible.load(Ordering::SeqCst);
-
-                                if is_panel_visible {
-                                    // Protect against double-click/spam-click hiding
-                                    let last_show_time = state.last_show.load(Ordering::SeqCst);
-                                    if now - last_show_time < 500 {
-                                        return;
+                    // Windows emits separate Down and Up events. Toggle once, on release.
+                    if let TrayIconEvent::Click {
+                        button,
+                        button_state: MouseButtonState::Up,
+                        rect,
+                        ..
+                    } = event
+                    {
+                        let app = tray.app_handle();
+                        let state = app.state::<AppState>();
+                        let scale = app
+                            .get_webview_window("main")
+                            .and_then(|w| w.scale_factor().ok())
+                            .unwrap_or(1.0);
+                        let anchor = placement::Rect::from_tray(rect, scale);
+                        *state.anchor.lock().unwrap() = Some(anchor);
+                        match button {
+                            MouseButton::Right => {
+                                hide_panel(app);
+                                if let Some(menu) = app.get_webview_window("tray-menu") {
+                                    let _ = app.emit_to("tray-menu", "tray-menu-open", ());
+                                    if placement::place_menu(
+                                        &menu,
+                                        anchor,
+                                        TRAY_MENU_WIDTH,
+                                        TRAY_MENU_HEIGHT,
+                                    )
+                                    .is_ok()
+                                    {
+                                        let _ = menu.show();
+                                        let _ = menu.set_focus();
                                     }
-                                    let _ = set_window_alpha(&window, 0);
-                                    let _ = window.set_position(tauri::Position::Physical(
-                                        tauri::PhysicalPosition {
-                                            x: -32000,
-                                            y: -32000,
-                                        },
-                                    ));
-                                    state.is_visible.store(false, Ordering::SeqCst);
-                                    state.last_blur.store(now, Ordering::SeqCst);
-                                } else {
-                                    let last_blur_time = state.last_blur.load(Ordering::SeqCst);
-                                    if now - last_blur_time < 250 {
-                                        return;
-                                    }
-                                    state.last_show.store(now, Ordering::SeqCst);
-                                    let _ = set_window_alpha(&window, 0);
-
-                                    // Use cached height for initial sizing and positioning
-                                    let cached_height = *state.height_cache.lock().unwrap();
-                                    let _ =
-                                        window.set_size(tauri::Size::Logical(tauri::LogicalSize {
-                                            width: 360.0,
-                                            height: cached_height,
-                                        }));
-
-                                    let scale_factor = window.scale_factor().unwrap_or(1.0);
-                                    let (tx, ty) = match rect.position {
-                                        tauri::Position::Physical(p) => (p.x, p.y),
-                                        tauri::Position::Logical(l) => (
-                                            (l.x * scale_factor) as i32,
-                                            (l.y * scale_factor) as i32,
-                                        ),
-                                    };
-                                    let tw = match rect.size {
-                                        tauri::Size::Physical(s) => s.width,
-                                        tauri::Size::Logical(l) => (l.width * scale_factor) as u32,
-                                    };
-
-                                    // DPI-aware physical size calculation
-                                    let cached_height = *state.height_cache.lock().unwrap();
-                                    let target_width_phys = (360.0 * scale_factor) as i32;
-                                    let target_height_phys = (cached_height * scale_factor) as i32;
-
-                                    let x = tx + (tw as i32 / 2) - (target_width_phys / 2);
-                                    let y = ty - target_height_phys - 10;
-
-                                    let _ = window.set_position(tauri::Position::Physical(
-                                        tauri::PhysicalPosition { x, y },
-                                    ));
-
-                                    let _ = window.set_background_color(Some(Color(0, 0, 0, 0)));
-                                    state.is_visible.store(true, Ordering::SeqCst);
-                                    let _ = window.set_focus();
-                                    let _ = set_window_alpha(&window, 255);
                                 }
                             }
+                            MouseButton::Left => {
+                                if let Some(menu) = app.get_webview_window("tray-menu") {
+                                    let _ = menu.hide();
+                                }
+                                if state.is_visible.load(Ordering::SeqCst) {
+                                    // The release following a double-click should
+                                    // not immediately close the newly shown panel.
+                                    if monotonic_ms()
+                                        .saturating_sub(state.last_show.load(Ordering::SeqCst))
+                                        >= 500
+                                    {
+                                        hide_panel(app);
+                                    }
+                                } else if monotonic_ms()
+                                    .saturating_sub(state.last_blur.load(Ordering::SeqCst))
+                                    >= 250
+                                {
+                                    if let Err(error) = show_panel(app, anchor) {
+                                        eprintln!("显示面板失败：{error}");
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 })
                 .build(app)?;
@@ -1009,34 +856,31 @@ pub fn run() {
                         if !state.is_visible.load(Ordering::SeqCst) {
                             return;
                         }
-                        let now = SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap()
-                            .as_millis() as u64;
-
-                        let last_show = state.last_show.load(Ordering::SeqCst);
-                        if now - last_show < 300 {
-                            return;
+                        if monotonic_ms().saturating_sub(state.last_show.load(Ordering::SeqCst))
+                            >= 300
+                        {
+                            hide_panel(&app_handle);
                         }
-
-                        state.last_blur.store(now, Ordering::SeqCst);
-                        let _ = set_window_alpha(&w, 0);
-                        let _ = w.set_position(tauri::Position::Physical(
-                            tauri::PhysicalPosition {
-                                x: -32000,
-                                y: -32000,
-                            },
-                        ));
-                        state.is_visible.store(false, Ordering::SeqCst);
                     }
-                    tauri::WindowEvent::ThemeChanged(theme) => {
-                        update_tray_icon_for_theme(&app_handle, *theme);
+                    tauri::WindowEvent::ThemeChanged(_) => {
                         // Re-apply window effect to match new theme
                         let w_clone = w.clone();
+                        let handle = app_handle.clone();
                         tauri::async_runtime::spawn(async move {
                             // Small delay to ensure registry/system state propagates if needed
                             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                            apply_window_effect(&w_clone);
+                            let h = handle.clone();
+                            let _ = handle.run_on_main_thread(move || {
+                                update_tray_icon_for_theme(
+                                    &h,
+                                    if is_light_mode_registry() {
+                                        Theme::Light
+                                    } else {
+                                        Theme::Dark
+                                    },
+                                );
+                                apply_window_effect(&w_clone);
+                            });
                         });
                     }
                     _ => {}
@@ -1051,6 +895,13 @@ pub fn run() {
                     }
                 });
             }
+
+            let shortcut_app = app.handle().clone();
+            app.manage(shortcut::ShortcutState::new(move |generation| {
+                let handle = shortcut_app.clone();
+                let _ = shortcut_app
+                    .run_on_main_thread(move || toggle_shortcut_panel(&handle, generation));
+            })?);
 
             Ok(())
         })
@@ -1069,120 +920,16 @@ pub fn run() {
             get_mouse_speed,
             set_mouse_speed,
             get_panel_visibility,
+            get_panel_active,
             resize_window,
             get_tray_menu_state,
+            set_shortcut,
             tray_menu_action,
             set_tray_menu_expanded,
             hide_tray_menu
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
-}
-
-async fn update_tray_menu(app_handle: &tauri::AppHandle) {
-    let (out_devs, in_devs) = get_audio_devices(app_handle).await;
-    let is_auto = get_autostart();
-    let app_state = app_handle.state::<AppState>();
-    let current_style = *app_state.blur_style.lock().unwrap();
-
-    let new_state = LastTrayState {
-        out_devs: out_devs.clone(),
-        in_devs: in_devs.clone(),
-        autostart: is_auto,
-        blur_style: current_style,
-    };
-
-    {
-        let mut last = app_state.last_tray_state.lock().unwrap();
-        if let Some(old) = &*last {
-            if old == &new_state {
-                return;
-            }
-        }
-        *last = Some(new_state);
-    }
-
-    let out_menu = Submenu::new(app_handle, "\u{64ad}\u{653e}\u{8bbe}\u{5907}", true).unwrap();
-    for d in out_devs {
-        let _ = out_menu.append(
-            &CheckMenuItem::with_id(
-                app_handle,
-                format!("out:{}", d.id),
-                &d.name,
-                true,
-                d.is_default,
-                None::<&str>,
-            )
-            .unwrap(),
-        );
-    }
-
-    let in_menu = Submenu::new(app_handle, "\u{5f55}\u{97f3}\u{8bbe}\u{5907}", true).unwrap();
-    for d in in_devs {
-        let _ = in_menu.append(
-            &CheckMenuItem::with_id(
-                app_handle,
-                format!("in:{}", d.id),
-                &d.name,
-                true,
-                d.is_default,
-                None::<&str>,
-            )
-            .unwrap(),
-        );
-    }
-
-    let style_menu = Submenu::new(app_handle, "\u{6a21}\u{7cca}\u{6837}\u{5f0f}", true).unwrap();
-    let style_items = [
-        ("style:mica", "\u{4e91}\u{6bcd} (Mica)", BlurStyle::Mica),
-        (
-            "style:mica_alt",
-            "\u{4e91}\u{6bcd} Alt (Mica Alt)",
-            BlurStyle::MicaAlt,
-        ),
-        (
-            "style:acrylic",
-            "\u{4e9a}\u{514b}\u{529b} (Acrylic)",
-            BlurStyle::Acrylic,
-        ),
-        ("style:blur", "\u{6a21}\u{7cca} (Blur)", BlurStyle::Blur),
-    ];
-    for (id, label, style) in style_items {
-        let _ = style_menu.append(
-            &CheckMenuItem::with_id(
-                app_handle,
-                id,
-                label,
-                true,
-                current_style == style,
-                None::<&str>,
-            )
-            .unwrap(),
-        );
-    }
-
-    let auto_item = CheckMenuItem::with_id(
-        app_handle,
-        "autostart",
-        "\u{5f00}\u{673a}\u{81ea}\u{542f}",
-        true,
-        is_auto,
-        None::<&str>,
-    )
-    .unwrap();
-
-    let quit_item =
-        MenuItem::with_id(app_handle, "quit", "\u{9000}\u{51fa}", true, None::<&str>).unwrap();
-
-    let menu = Menu::with_items(
-        app_handle,
-        &[&out_menu, &in_menu, &style_menu, &auto_item, &quit_item],
-    )
-    .unwrap();
-
-    if let Some(tray) = app_handle.tray_by_id("main") {
-        let _ = tray.set_menu(Some(menu));
-    }
 }
 
 fn get_autostart() -> bool {
@@ -1211,7 +958,11 @@ fn set_autostart(enable: bool) -> Result<(), String> {
         let val = format!("\"{}\"", path);
         run.set_value(app_name, &val).map_err(|e| e.to_string())?;
     } else {
-        let _ = run.delete_value(app_name);
+        match run.delete_value(app_name) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.to_string()),
+        }
     }
     Ok(())
 }
@@ -1232,17 +983,17 @@ fn get_saved_blur_style() -> BlurStyle {
     BlurStyle::MicaAlt
 }
 
-fn set_saved_blur_style(style: BlurStyle) {
+fn set_saved_blur_style(style: BlurStyle) -> Result<(), String> {
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let (key, _) = match hkcu.create_subkey("Software\\WinControlCenter") {
-        Ok(v) => v,
-        Err(_) => return,
-    };
+    let (key, _) = hkcu
+        .create_subkey("Software\\WinControlCenter")
+        .map_err(|e| e.to_string())?;
     let val = match style {
         BlurStyle::Mica => "mica",
         BlurStyle::MicaAlt => "mica_alt",
         BlurStyle::Acrylic => "acrylic",
         BlurStyle::Blur => "blur",
     };
-    let _ = key.set_value("BlurStyle", &val.to_string());
+    key.set_value("BlurStyle", &val.to_string())
+        .map_err(|e| e.to_string())
 }

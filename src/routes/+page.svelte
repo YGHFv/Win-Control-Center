@@ -2,13 +2,12 @@
   import { invoke, convertFileSrc } from "@tauri-apps/api/core";
   import { listen } from "@tauri-apps/api/event";
   import { onMount, tick } from "svelte";
-  // import Slider from "$lib/components/Slider.svelte";
-  // Temporarily NOT using AppRow component to keep things raw and verifiable
-  // import AppRow from "$lib/components/AppRow.svelte";
+  import { createLatestWriter, createRevision, enabledQueries } from "../lib/state.js";
 
   /** @typedef {{ id: string, name: string, is_default: boolean }} TrayMenuDevice */
   /** @typedef {{ speaker: boolean, microphone: boolean, brightness: boolean, mouse_speed: boolean, volume_mixer: boolean }} PanelVisibility */
-  /** @typedef {{ playback_devices: TrayMenuDevice[], recording_devices: TrayMenuDevice[], autostart: boolean, blur_style: string, controls: PanelVisibility }} TrayMenuState */
+  /** @typedef {{ enabled: boolean, combination: string, error: string | null }} ShortcutStatus */
+  /** @typedef {{ playback_devices: TrayMenuDevice[], recording_devices: TrayMenuDevice[], autostart: boolean, blur_style: string, controls: PanelVisibility, shortcut: ShortcutStatus }} TrayMenuState */
   /** @typedef {{ id: string, number: number, name: string, brightness: number | null, brightness_display: number }} MonitorBrightness */
   /** @typedef {{ pending: number | undefined, running: boolean }} BrightnessUpdate */
 
@@ -63,9 +62,39 @@
     autostart: false,
     blur_style: "mica_alt",
     controls: panelVisibility,
+    shortcut: { enabled: false, combination: "Ctrl+X", error: null },
   };
+  let shortcutModifiers = "Ctrl";
+  let shortcutKey = "X";
+  const shortcutModifierOptions = ["Ctrl", "Alt", "Shift", "Ctrl+Alt", "Ctrl+Shift", "Alt+Shift", "Ctrl+Alt+Shift"];
+  const shortcutKeyOptions = [
+    ..."ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789",
+    ...Array.from({length: 11}, (_, i) => `F${i + 1}`),
+  ];
 
-  /** @type {Array<{pid: number, name: string, volume: number, is_muted: boolean, volume_display: number, icon_path: string}>} */
+  function syncShortcutDraft() {
+    const parts = trayMenuState.shortcut.combination.split("+");
+    shortcutKey = parts.pop() || "X";
+    shortcutModifiers = parts.join("+") || "Ctrl";
+  }
+
+  /** @param {boolean} enabled */
+  async function saveShortcut(enabled) {
+    if (menuBusy) return;
+    menuBusy = true;
+    menuError = "";
+    try {
+      const shortcut = /** @type {ShortcutStatus} */ (await invoke("set_shortcut", {
+        settings: { enabled, combination: `${shortcutModifiers}+${shortcutKey}` },
+      }));
+      trayMenuState = { ...trayMenuState, shortcut };
+      syncShortcutDraft();
+    } catch (error) {
+      menuError = String(error);
+    } finally { menuBusy = false; }
+  }
+
+  /** @type {Array<{id: string, name: string, volume: number, is_muted: boolean, volume_display: number, icon_path: string}>} */
   let apps = [];
 
   /** @type {any} */
@@ -74,6 +103,31 @@
   let isDragging = false;
   let initialLoaded = false;
   let pollingLock = false;
+  let panelActive = false;
+  let disposed = false;
+  let appsLoaded = false;
+  let menuBusy = false;
+  let menuError = "";
+  let menuLeftward = false;
+  /** @type {Set<string>} */
+  let failedIcons = new Set();
+  /** @type {Record<string, string>} */
+  let controlErrors = {};
+  const revision = createRevision();
+  function interact() { revision.bump(); lastInteraction = Date.now(); }
+  const writer = createLatestWriter(
+    async (_key, request) => { await invoke(request.command, request.args); },
+    (key, error) => {
+      interact();
+      if (error) controlErrors = { ...controlErrors, [key]: String(error) };
+      else { delete controlErrors[key]; controlErrors = { ...controlErrors }; }
+    },
+  );
+  /** @param {string} key @param {string} command @param {Record<string, unknown>} args */
+  function writeControl(key, command, args) {
+    interact();
+    writer.set(key, {command, args});
+  }
   $: hasMergedControls =
     panelVisibility.speaker ||
     panelVisibility.microphone ||
@@ -85,7 +139,7 @@
     const mainEl = document.querySelector("main");
     if (mainEl) {
       // Offset height is the most reliable for border-box
-      const h = mainEl.offsetHeight;
+      const h = Math.ceil(mainEl.getBoundingClientRect().height);
       try {
         await invoke("resize_window", { height: h });
       } catch (e) {
@@ -101,44 +155,13 @@
   $: if (initialLoaded && monitors) {
     adjustHeight();
   }
+  $: if (initialLoaded && controlErrors) { adjustHeight(); }
   $: if (initialLoaded && brightnessErrors) {
     adjustHeight();
   }
 
-  /**
-   * @template {(...args: any[]) => any} T
-   * @param {T} func
-   * @param {number} wait
-   * @returns {T}
-   */
-  function debounce(func, wait) {
-    /** @type {any} */
-    let timeout;
-    return /** @type {T} */ ((...args) => {
-      clearTimeout(timeout);
-      timeout = setTimeout(() => func(...args), wait);
-    });
-  }
-
-  // --- IPC UPDATERS ---
-
-  /** @param {number} val */
-  const updateSysVol = debounce(async (/** @type {number} */ val) => {
-    try {
-      await invoke("set_system_volume", { vol: val / 100.0 });
-    } catch (e) {
-      console.error(e);
-    }
-  }, 50);
-
-  /** @param {number} val */
-  const updateMicVol = debounce(async (/** @type {number} */ val) => {
-    try {
-      await invoke("set_mic_volume", { vol: val / 100.0 });
-    } catch (e) {
-      console.error(e);
-    }
-  }, 50);
+  const updateSysVol = (/** @type {number} */ val) => writeControl("speaker", "set_system_volume", {vol: val / 100});
+  const updateMicVol = (/** @type {number} */ val) => writeControl("microphone", "set_mic_volume", {vol: val / 100});
 
   /**
    * @param {string} id
@@ -161,7 +184,7 @@
     update.running = true;
     try {
       // Keep only the latest queued value during a slow hardware write.
-      while (update.pending !== undefined) {
+      while (update.pending !== undefined && !disposed) {
         const val = update.pending;
         update.pending = undefined;
         try {
@@ -176,43 +199,24 @@
     } finally {
       update.running = false;
       brightnessUpdates.delete(id);
-      lastInteraction = Date.now();
+      interact();
     }
   }
 
-  /** @param {number} val */
-  const updateMouseSpeed = debounce(async (/** @type {number} */ val) => {
-    try {
-      await invoke("set_mouse_speed", { val: Math.round(val) });
-    } catch (e) {
-      console.error(e);
-    }
-  }, 100);
-
-  /**
-   * @param {number} pid
-   * @param {number} vol
-   */
-  const updateAppVol = debounce(async (
-    /** @type {number} */ pid,
-    /** @type {number} */ vol,
-  ) => {
-    try {
-      await invoke("set_app_volume", { pid, vol: vol / 100.0 });
-    } catch (e) {
-      console.error(e);
-    }
-  }, 50);
+  const updateMouseSpeed = (/** @type {number} */ val) => writeControl("mouse_speed", "set_mouse_speed", {val: Math.round(val)});
+  const updateAppVol = (/** @type {string} */ id, /** @type {number} */ vol) => writeControl(`volume:${id}`, "set_app_volume", {id, vol: vol / 100});
 
   // --- EVENT HANDLERS ---
 
   function setSysVol() {
-    lastInteraction = Date.now();
+    interact();
+    sysMuted = false;
     updateSysVol(sysVol);
   }
 
   function setMicVol() {
-    lastInteraction = Date.now();
+    interact();
+    micMuted = false;
     updateMicVol(micVol);
   }
 
@@ -221,153 +225,98 @@
    * @param {number} value
    */
   function setBrightness(monitor, value) {
-    lastInteraction = Date.now();
+    interact();
     monitor.brightness_display = value;
     monitors = monitors;
     updateBrightness(monitor.id, value);
   }
 
   function setMouseSpeed() {
-    lastInteraction = Date.now();
+    interact();
     updateMouseSpeed(mouseSpeed);
   }
 
   /**
-   * @param {number} pid
+   * @param {string} id
    * @param {number} vol
    */
-  function setAppVol(pid, vol) {
-    lastInteraction = Date.now();
-    const app = apps.find((a) => a.pid === pid);
+  function setAppVol(id, vol) {
+    interact();
+    const app = apps.find((a) => a.id === id);
     if (app) {
       app.volume_display = vol;
       app.volume = vol / 100.0;
       apps = apps; // Force Svelte 5 compatibility refresh
     }
-    updateAppVol(pid, vol);
+    updateAppVol(id, vol);
   }
 
   /**
-   * @param {number} pid
+   * @param {string} id
    * @param {boolean} currentMute
    */
-  async function toggleAppMute(pid, currentMute) {
-    lastInteraction = Date.now();
-    const app = apps.find((a) => a.pid === pid);
-    if (app) {
-      app.is_muted = !currentMute;
-      apps = apps; // Force Svelte 5 compatibility refresh
-    }
-    try {
-      await invoke("set_app_mute", { pid, mute: !currentMute });
-    } catch (e) {
-      console.error(e);
-    }
+  function toggleAppMute(id, currentMute) {
+    const app = apps.find((a) => a.id === id);
+    if (app) { app.is_muted = !currentMute; apps = apps; }
+    writeControl(`mute:${id}`, "set_app_mute", {id, mute: !currentMute});
   }
 
   function handleDragStart() {
     isDragging = true;
-    lastInteraction = Date.now();
+    interact();
   }
 
   function handleDragEnd() {
     isDragging = false;
-    lastInteraction = Date.now();
+    interact();
   }
 
-  async function toggleSysMute() {
-    lastInteraction = Date.now();
+  function toggleSysMute() {
     sysMuted = !sysMuted;
-    try {
-      await invoke("set_system_mute", { mute: sysMuted });
-    } catch (e) {
-      console.error(e);
-    }
+    writeControl("speaker-mute", "set_system_mute", {mute: sysMuted});
   }
-
-  async function toggleMicMute() {
-    lastInteraction = Date.now();
+  function toggleMicMute() {
     micMuted = !micMuted;
-    try {
-      await invoke("set_mic_mute", { mute: micMuted });
-    } catch (e) {
-      console.error(e);
-    }
+    writeControl("microphone-mute", "set_mic_mute", {mute: micMuted});
   }
 
-  async function loadState() {
-    if (pollingLock) return;
-    // Don't poll for 3 seconds after any interaction to give OS time to settle and prevent flicker
-    if (initialLoaded && Date.now() - lastInteraction < 3000) return;
-
+  async function loadState(force = false) {
+    if (disposed || !panelActive || pollingLock || writer.busy() || isDragging) return;
+    if (!force && initialLoaded && Date.now() - lastInteraction < 800) return;
     pollingLock = true;
-
+    const snapshot = revision.snapshot();
+    const queries = enabledQueries(panelVisibility);
     try {
-      const results = await Promise.allSettled([
-        invoke("get_system_volume"),
-        invoke("get_mic_volume"),
-        invoke("get_mouse_speed"),
-        invoke("get_app_volumes"),
-      ]);
-
-      if (isDragging) return;
-
-      const [resSys, resMic, resSpd, resApps] = results;
-
-      if (resSys.status === "fulfilled") {
-        const [v, m] = resSys.value;
-        const vol = v * 100;
-        if (!initialLoaded || Math.abs(vol - sysVol) > 1 || sysMuted !== m) {
-          sysVol = vol;
-          sysMuted = m;
+      const results = await Promise.allSettled(queries.map(([, command]) => invoke(command)));
+      if (disposed || !panelActive || isDragging || writer.busy() || !revision.current(snapshot)) return;
+      results.forEach((result, index) => {
+        const [key] = queries[index];
+        if (result.status === "rejected") { controlErrors[key] = String(result.reason); return; }
+        delete controlErrors[key];
+        if (key === "speaker") [sysVol, sysMuted] = [result.value[0] * 100, result.value[1]];
+        if (key === "microphone") [micVol, micMuted] = [result.value[0] * 100, result.value[1]];
+        if (key === "mouse_speed") mouseSpeed = result.value;
+        if (key === "volume_mixer") {
+          apps = result.value.map((/** @type {any} */ app) => ({...app, volume_display: Math.round(app.volume * 100)}));
+          appsLoaded = true;
         }
-      }
-
-      if (resMic.status === "fulfilled") {
-        const [v, m] = resMic.value;
-        const vol = v * 100;
-        if (!initialLoaded || Math.abs(vol - micVol) > 1 || micMuted !== m) {
-          micVol = vol;
-          micMuted = m;
-        }
-      }
-
-      if (resSpd.status === "fulfilled") {
-        mouseSpeed = resSpd.value;
-      }
-
-      if (resApps.status === "fulfilled") {
-        const newApps = resApps.value.map((/** @type {any} */ a) => ({
-          ...a,
-          volume_display: Math.round(a.volume * 100),
-        }));
-        // Merge instead of replacing to preserve local state of what's currently being interacted with
-        if (!isDragging) {
-          apps = newApps;
-        }
-      }
-
-      if (!initialLoaded) {
-        initialLoaded = true;
-        adjustHeight();
-      }
-    } catch (e) {
-      console.error("Load State Error:", e);
-    } finally {
-      pollingLock = false;
-    }
+      });
+      controlErrors = { ...controlErrors };
+      initialLoaded = true;
+      await adjustHeight();
+    } finally { pollingLock = false; }
   }
 
-  async function loadMonitors() {
-    if (monitorPollingLock || isDragging) return;
-    if (monitorsLoaded && Date.now() - lastInteraction < 3000) return;
+  async function loadMonitors(force = false) {
+    if (disposed || !panelActive || !panelVisibility.brightness || monitorPollingLock || isDragging) return;
+    if (!force && monitorsLoaded && Date.now() - lastInteraction < 800) return;
     monitorPollingLock = true;
-    const interactionAtStart = lastInteraction;
+    const interactionAtStart = revision.snapshot();
     try {
       const results = /** @type {Array<Omit<MonitorBrightness, "brightness_display">>} */ (
         await invoke("get_monitor_brightness")
       );
-      if (isDragging || interactionAtStart !== lastInteraction) return;
+      if (disposed || !panelActive || isDragging || !revision.current(interactionAtStart)) return;
       monitors = results.map((monitor) => {
         const previous = monitors.find((item) => item.id === monitor.id);
         const update = brightnessUpdates.get(monitor.id);
@@ -394,8 +343,9 @@
       trayMenuState = /** @type {TrayMenuState} */ (
         await invoke("get_tray_menu_state")
       );
+      syncShortcutDraft();
     } catch (e) {
-      console.error("Tray Menu State Error:", e);
+      menuError = String(e);
     }
   }
 
@@ -443,6 +393,9 @@
    * @param {string | undefined} value
    */
   async function runTrayMenuAction(action, value = undefined) {
+    if (menuBusy) return;
+    menuBusy = true;
+    menuError = "";
     try {
       await invoke("tray_menu_action", { action, value: value ?? null });
       if (action !== "quit") {
@@ -452,8 +405,8 @@
         }
       }
     } catch (e) {
-      console.error("Tray Menu Action Error:", e);
-    }
+      menuError = String(e);
+    } finally { menuBusy = false; }
   }
 
   async function hideTrayMenu() {
@@ -466,61 +419,72 @@
   }
 
   onMount(() => {
-    isTrayMenu =
-      window.location.hash === "#menu" ||
-      new URLSearchParams(window.location.search).get("view") === "menu";
-
-    if (isTrayMenu) {
-      const handleTrayMenuFocus = () => {
-        resetTrayMenuLayout();
-        loadTrayMenuState();
-      };
-      handleTrayMenuFocus();
-      window.addEventListener("focus", handleTrayMenuFocus);
-
-      return () => {
-        window.removeEventListener("focus", handleTrayMenuFocus);
-      };
+    isTrayMenu = window.location.hash === "#menu" || new URLSearchParams(window.location.search).get("view") === "menu";
+    /** @type {Array<() => void>} */
+    const cleanup = [];
+    /** @param {string} name @param {(event: import("@tauri-apps/api/event").Event<unknown>) => void} handler */
+    function subscribe(name, handler) {
+      return listen(name, handler).then((unlisten) => {
+        if (disposed) unlisten(); else cleanup.push(unlisten);
+      }).catch(console.error);
     }
-
-    loadPanelVisibility();
-    loadState();
-    loadMonitors();
-    interval = setInterval(() => {
-      loadState();
-      loadMonitors();
-    }, 2500);
-
-    /** @type {undefined | (() => void)} */
-    let unlistenPanelVisibility;
-    listen("panel-visibility-changed", (event) => {
-      panelVisibility = /** @type {PanelVisibility} */ (event.payload);
-      adjustHeight();
-    }).then((unlisten) => {
-      unlistenPanelVisibility = unlisten;
-    });
-
-    const handleGlobalUp = () => {
-      if (isDragging) isDragging = false;
-    };
-    window.addEventListener("pointerup", handleGlobalUp);
-    window.addEventListener("blur", handleGlobalUp);
-    // Resize on window resize (system scale change)? Typically just on logic change.
-
-    return () => {
-      if (interval) clearInterval(interval);
-      for (const update of brightnessUpdates.values()) {
-        update.pending = undefined;
+    if (isTrayMenu) {
+      const open = () => { resetTrayMenuLayout(); menuError = ""; void loadTrayMenuState(); };
+      window.addEventListener("focus", open);
+      void subscribe("tray-menu-open", open);
+      void subscribe("tray-menu-direction", (event) => { menuLeftward = Boolean(event.payload); });
+      open();
+      cleanup.push(() => window.removeEventListener("focus", open));
+    } else {
+      /** @param {boolean} active */
+      function setActive(active) {
+        panelActive = active;
+        revision.bump();
+        if (active) { void loadState(true); void loadMonitors(true); void adjustHeight(); }
       }
-      if (unlistenPanelVisibility) unlistenPanelVisibility();
-      window.removeEventListener("pointerup", handleGlobalUp);
-      window.removeEventListener("blur", handleGlobalUp);
+      void (async () => {
+        await subscribe("panel-active-changed", (event) => setActive(Boolean(event.payload)));
+        await subscribe("panel-visibility-changed", (event) => {
+          panelVisibility = /** @type {PanelVisibility} */ (event.payload);
+          revision.bump();
+          void loadState(true); void loadMonitors(true); void adjustHeight();
+        });
+        await loadPanelVisibility();
+        if (!disposed) setActive(await invoke("get_panel_active"));
+      })().catch(console.error);
+      interval = setInterval(() => { void loadState(); void loadMonitors(); }, 2500);
+      const handleGlobalUp = () => { if (isDragging) handleDragEnd(); };
+      window.addEventListener("pointerup", handleGlobalUp);
+      window.addEventListener("pointercancel", handleGlobalUp);
+      window.addEventListener("blur", handleGlobalUp);
+      cleanup.push(() => {
+        window.removeEventListener("pointerup", handleGlobalUp);
+        window.removeEventListener("pointercancel", handleGlobalUp);
+        window.removeEventListener("blur", handleGlobalUp);
+      });
+    }
+    const handleKey = (/** @type {KeyboardEvent} */ event) => {
+      if (event.key === "Escape" && isTrayMenu) { event.preventDefault(); void hideTrayMenu(); }
+      if (isTrayMenu && event.key === "ArrowLeft" && document.activeElement?.closest(".context-submenu")) {
+        event.preventDefault();
+        document.querySelector(/** @type {"button"} */ (".context-menu button[aria-expanded=true]"))?.focus();
+      }
+    };
+    window.addEventListener("keydown", handleKey);
+    return () => {
+      disposed = true;
+      writer.dispose();
+      if (interval) clearInterval(interval);
+      for (const update of brightnessUpdates.values()) update.pending = undefined;
+      for (const dispose of cleanup) dispose();
+      window.removeEventListener("keydown", handleKey);
     };
   });
 </script>
 
 {#if isTrayMenu}
   <div
+    class:leftward={menuLeftward}
     class="tray-menu-stage {activeSubmenu ? 'expanded' : ''} {activeSubmenu}"
     role="presentation"
     oncontextmenu={(e) => {
@@ -528,12 +492,25 @@
       hideTrayMenu();
     }}
     onmouseleave={() => {
-      setActiveSubmenu("");
+      if (!document.activeElement?.closest(".tray-menu-stage")) setActiveSubmenu("");
     }}
   >
-    <nav class="context-menu" aria-label="Tray menu">
+    <nav class="context-menu" aria-label="托盘菜单" aria-busy={menuBusy}>
+      {#if menuError}<div class="menu-error" role="alert">{menuError}</div>{/if}
+      {#if menuBusy}<div class="menu-error" role="status">正在应用设置…</div>{/if}
       <button
         class="menu-row {activeSubmenu === 'controls' ? 'active' : ''}"
+        aria-expanded={activeSubmenu === "controls"}
+        aria-haspopup="true"
+        onclick={() => setActiveSubmenu("controls")}
+        onfocus={() => setActiveSubmenu("controls")}
+        onkeydown={(event) => {
+          if (event.key === "ArrowRight") {
+            event.preventDefault();
+            setActiveSubmenu("controls");
+            void tick().then(() => document.querySelector(/** @type {"button"} */ (".context-submenu button"))?.focus());
+          }
+        }}
         onmouseenter={() => {
           setActiveSubmenu("controls");
         }}
@@ -547,6 +524,17 @@
 
       <button
         class="menu-row {activeSubmenu === 'playback' ? 'active' : ''}"
+        aria-expanded={activeSubmenu === "playback"}
+        aria-haspopup="true"
+        onclick={() => setActiveSubmenu("playback")}
+        onfocus={() => setActiveSubmenu("playback")}
+        onkeydown={(event) => {
+          if (event.key === "ArrowRight") {
+            event.preventDefault();
+            setActiveSubmenu("playback");
+            void tick().then(() => document.querySelector(/** @type {"button"} */ (".context-submenu button"))?.focus());
+          }
+        }}
         onmouseenter={() => {
           setActiveSubmenu("playback");
         }}
@@ -560,6 +548,17 @@
 
       <button
         class="menu-row {activeSubmenu === 'recording' ? 'active' : ''}"
+        aria-expanded={activeSubmenu === "recording"}
+        aria-haspopup="true"
+        onclick={() => setActiveSubmenu("recording")}
+        onfocus={() => setActiveSubmenu("recording")}
+        onkeydown={(event) => {
+          if (event.key === "ArrowRight") {
+            event.preventDefault();
+            setActiveSubmenu("recording");
+            void tick().then(() => document.querySelector(/** @type {"button"} */ (".context-submenu button"))?.focus());
+          }
+        }}
         onmouseenter={() => {
           setActiveSubmenu("recording");
         }}
@@ -573,6 +572,17 @@
 
       <button
         class="menu-row {activeSubmenu === 'style' ? 'active' : ''}"
+        aria-expanded={activeSubmenu === "style"}
+        aria-haspopup="true"
+        onclick={() => setActiveSubmenu("style")}
+        onfocus={() => setActiveSubmenu("style")}
+        onkeydown={(event) => {
+          if (event.key === "ArrowRight") {
+            event.preventDefault();
+            setActiveSubmenu("style");
+            void tick().then(() => document.querySelector(/** @type {"button"} */ (".context-submenu button"))?.focus());
+          }
+        }}
         onmouseenter={() => {
           setActiveSubmenu("style");
         }}
@@ -584,6 +594,28 @@
         <span class="menu-chevron">›</span>
       </button>
 
+      <button
+        class="menu-row {activeSubmenu === 'shortcut' ? 'active' : ''}"
+        aria-expanded={activeSubmenu === "shortcut"}
+        aria-haspopup="true"
+        onclick={() => setActiveSubmenu("shortcut")}
+        onfocus={() => setActiveSubmenu("shortcut")}
+        onmouseenter={() => setActiveSubmenu("shortcut")}
+        onkeydown={(event) => {
+          if (event.key === "ArrowRight") {
+            event.preventDefault();
+            setActiveSubmenu("shortcut");
+            void tick().then(() => document.querySelector(/** @type {"input"} */ (".shortcut-toggle"))?.focus());
+          }
+        }}
+      >
+        <span class="menu-icon" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="2" /><path d="M5 9h2m3 0h2m3 0h2m-12 3h2m3 0h2m3 0h2M7 16h10" /></svg>
+        </span>
+        <span class="menu-label">快捷键</span>
+        <span class="menu-chevron">›</span>
+      </button>
+
       <div class="menu-separator"></div>
 
       <button
@@ -591,7 +623,8 @@
         onmouseenter={() => {
           setActiveSubmenu("");
         }}
-        onclick={() => runTrayMenuAction("autostart")}
+        disabled={menuBusy}
+               onclick={() => runTrayMenuAction("autostart")}
       >
         <span class="menu-check">{trayMenuState.autostart ? "✓" : ""}</span>
         <span class="menu-label">开机自启</span>
@@ -602,7 +635,8 @@
         onmouseenter={() => {
           setActiveSubmenu("");
         }}
-        onclick={() => runTrayMenuAction("quit")}
+        disabled={menuBusy}
+               onclick={() => runTrayMenuAction("quit")}
       >
         <span class="menu-icon">
           <svg viewBox="0 0 24 24"><path d="M12 3v9" /><path d="M6.4 6.4a8 8 0 1 0 11.2 0" /></svg>
@@ -613,11 +647,46 @@
 
     {#if activeSubmenu}
       <div class="context-submenu {activeSubmenu}">
-        {#if activeSubmenu === "controls"}
+        {#if activeSubmenu === "shortcut"}
+          <div class="shortcut-settings">
+            <label class="shortcut-enable">
+              <input
+                class="shortcut-toggle"
+                type="checkbox"
+                disabled={menuBusy}
+                checked={trayMenuState.shortcut.enabled}
+                onchange={(event) => {
+                  const enabled = event.currentTarget.checked;
+                  event.currentTarget.checked = trayMenuState.shortcut.enabled;
+                  void saveShortcut(enabled);
+                }}
+              />
+              启用快捷键
+            </label>
+            <p class="shortcut-hint">打开或收起控制面板。默认禁用，仅勾选后生效。</p>
+            <label class="shortcut-field">修饰键
+              <select aria-label="修饰键" bind:value={shortcutModifiers} disabled={menuBusy}>
+                {#each shortcutModifierOptions as modifier}<option value={modifier}>{modifier}</option>{/each}
+              </select>
+            </label>
+            <label class="shortcut-field">主键
+              <select aria-label="主键" bind:value={shortcutKey} disabled={menuBusy}>
+                {#each shortcutKeyOptions as key}<option value={key}>{key}</option>{/each}
+              </select>
+            </label>
+            <button class="shortcut-save" disabled={menuBusy} onclick={() => saveShortcut(trayMenuState.shortcut.enabled)}>保存组合</button>
+            <p class="shortcut-hint" role="status">{trayMenuState.shortcut.enabled ? "已启用" : "未启用"} · {trayMenuState.shortcut.combination}</p>
+            {#if shortcutModifiers === "Ctrl" && shortcutKey === "X"}
+              <p class="shortcut-hint">Ctrl+X 通常用于剪切，启用后可能影响其他程序；可改用 Ctrl+Alt+X。</p>
+            {/if}
+            {#if trayMenuState.shortcut.error}<p class="menu-error" role="alert">{trayMenuState.shortcut.error}</p>{/if}
+          </div>
+        {:else if activeSubmenu === "controls"}
           {#each controlOptions as control}
             <button
               class="menu-row"
-              onclick={() => runTrayMenuAction("control", control.id)}
+              disabled={menuBusy}
+               onclick={() => runTrayMenuAction("control", control.id)}
             >
               <span class="menu-check">{trayMenuState.controls[control.id] ? "✓" : ""}</span>
               <span class="menu-label">{control.label}</span>
@@ -628,7 +697,8 @@
             <button
               class="menu-row"
               title={device.name}
-              onclick={() => runTrayMenuAction("playback", device.id)}
+              disabled={menuBusy}
+               onclick={() => runTrayMenuAction("playback", device.id)}
             >
               <span class="menu-check">{device.is_default ? "✓" : ""}</span>
               <span class="menu-label">{device.name}</span>
@@ -641,7 +711,8 @@
             <button
               class="menu-row"
               title={device.name}
-              onclick={() => runTrayMenuAction("recording", device.id)}
+              disabled={menuBusy}
+               onclick={() => runTrayMenuAction("recording", device.id)}
             >
               <span class="menu-check">{device.is_default ? "✓" : ""}</span>
               <span class="menu-label">{device.name}</span>
@@ -653,7 +724,8 @@
           {#each styleOptions as style}
             <button
               class="menu-row"
-              onclick={() => runTrayMenuAction("style", style.id)}
+              disabled={menuBusy}
+               onclick={() => runTrayMenuAction("style", style.id)}
             >
               <span class="menu-check">{trayMenuState.blur_style === style.id ? "✓" : ""}</span>
               <span class="menu-label">{style.label}</span>
@@ -665,13 +737,17 @@
   </div>
 {:else}
 <main>
+  {#each Object.values(controlErrors) as error}
+    <div class="control-error" role="alert">{error}</div>
+  {/each}
   {#if hasMergedControls}
   <section class="merged-controls">
     {#if panelVisibility.speaker}
     <div class="control-row">
-      <div
+      <button type="button"
         class="icon-box {sysMuted ? 'muted' : ''}"
         title="System Volume"
+        aria-label="扬声器静音" aria-pressed={sysMuted}
         onclick={toggleSysMute}
         style="cursor: pointer;"
       >
@@ -699,13 +775,14 @@
             />
           {/if}
         </svg>
-      </div>
+      </button>
       <div class="slider-container">
         <input
           type="range"
           min="0"
           max="100"
-          bind:value={sysVol}
+          aria-label="扬声器音量"
+           bind:value={sysVol}
           oninput={setSysVol}
           onpointerdown={handleDragStart}
           onpointerup={handleDragEnd}
@@ -717,9 +794,10 @@
 
     {#if panelVisibility.microphone}
     <div class="control-row">
-      <div
+      <button type="button"
         class="icon-box {micMuted ? 'muted' : ''}"
         title="Microphone"
+        aria-label="麦克风静音" aria-pressed={micMuted}
         onclick={toggleMicMute}
         style="cursor: pointer;"
       >
@@ -745,13 +823,14 @@
             <line x1="1" y1="1" x2="23" y2="23" />
           {/if}
         </svg>
-      </div>
+      </button>
       <div class="slider-container">
         <input
           type="range"
           min="0"
           max="100"
-          bind:value={micVol}
+          aria-label="麦克风音量"
+           bind:value={micVol}
           oninput={setMicVol}
           onpointerdown={handleDragStart}
           onpointerup={handleDragEnd}
@@ -840,7 +919,8 @@
           type="range"
           min="1"
           max="20"
-          bind:value={mouseSpeed}
+          aria-label="鼠标速度"
+           bind:value={mouseSpeed}
           oninput={setMouseSpeed}
           onpointerdown={handleDragStart}
           onpointerup={handleDragEnd}
@@ -855,15 +935,16 @@
   {#if panelVisibility.volume_mixer}
   <section class="app-section">
     <div class="app-list">
-      {#each apps as app (app.pid + app.name)}
+      {#each apps as app (app.id)}
         <div class="app-row">
-          <div
+          <button type="button"
             class="icon-box {app.is_muted ? 'muted' : ''}"
             title={app.name}
             style="cursor: pointer;"
-            onclick={() => toggleAppMute(app.pid, app.is_muted)}
+            aria-label={`${app.name} 静音`} aria-pressed={app.is_muted}
+            onclick={() => toggleAppMute(app.id, app.is_muted)}
           >
-            {#if app.icon_path && app.icon_path !== ""}
+            {#if app.icon_path && !failedIcons.has(app.id)}
               <img
                 class="app-icon"
                 style="filter: {app.is_muted
@@ -872,14 +953,7 @@
                 src={app.icon_path.startsWith("data:")
                   ? app.icon_path
                   : convertFileSrc(app.icon_path)}
-                onerror={(e) => {
-                  const target = /** @type {HTMLImageElement} */ (
-                    e.currentTarget
-                  );
-                  target.style.display = "none";
-                  // In case of error, the user will see nothing or we could show fallback here,
-                  // but to be safe and clean we use Svelte's conditional rendering.
-                }}
+                onerror={() => { failedIcons = new Set([...failedIcons, app.id]); }}
                 alt=""
               />
             {:else}
@@ -901,18 +975,19 @@
                 >
               </div>
             {/if}
-          </div>
+          </button>
 
           <div class="slider-container">
             <input
               type="range"
               min="0"
               max="100"
-              bind:value={app.volume_display}
+              aria-label={`${app.name} 音量`}
+               bind:value={app.volume_display}
               oninput={(e) => {
                 const v = e.currentTarget.valueAsNumber;
                 app.volume = v / 100;
-                setAppVol(app.pid, v);
+                setAppVol(app.id, v);
               }}
               onpointerdown={handleDragStart}
               onpointerup={handleDragEnd}
@@ -921,7 +996,7 @@
           </div>
         </div>
       {:else}
-        <div class="loading">Scanning sessions...</div>
+        <div class="loading">{controlErrors.volume_mixer ? "无法读取音频会话" : appsLoaded ? "暂无应用音频会话" : "正在读取音频会话…"}</div>
       {/each}
     </div>
   </section>
@@ -938,7 +1013,8 @@
     margin: 0;
     padding: 0;
     user-select: none;
-    overflow: hidden;
+    overflow-x: hidden;
+    overflow-y: auto;
   }
 
   @media (prefers-color-scheme: dark) {
@@ -967,10 +1043,13 @@
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.1);
   }
 
+  .control-error, .menu-error { padding: 6px; font-size: 12px; color: #c42b1c; overflow-wrap: anywhere; }
+  button.icon-box { border: 0; background: transparent; padding: 0; color: inherit; font: inherit; }
+  button:focus-visible, input:focus-visible { outline: 2px solid #0078d4; outline-offset: 2px; }
   .tray-menu-stage {
     box-sizing: border-box;
-    width: 192px;
-    height: 286px;
+    width: min(192px, 100vw);
+    height: min(326px, 100vh);
     position: relative;
     padding: 0;
     background: transparent;
@@ -978,19 +1057,20 @@
   }
 
   .tray-menu-stage.expanded {
-    width: 390px;
-    height: 340px;
+    width: min(390px, 100vw);
+    height: min(340px, 100vh);
   }
 
   .tray-menu-stage.playback,
-  .tray-menu-stage.recording {
-    width: 460px;
+  .tray-menu-stage.recording,
+  .tray-menu-stage.shortcut {
+    width: min(460px, 100vw);
   }
 
   .context-menu,
   .context-submenu {
     width: 176px;
-    max-height: 322px;
+    max-height: calc(100vh - 16px);
     box-sizing: border-box;
     padding: 6px;
     border-radius: 8px;
@@ -1000,7 +1080,7 @@
       0 8px 22px rgba(0, 0, 0, 0.12),
       0 1px 4px rgba(0, 0, 0, 0.1);
     backdrop-filter: blur(26px) saturate(1.35);
-    overflow: hidden;
+    overflow-y: auto;
   }
 
   .context-menu {
@@ -1013,14 +1093,28 @@
     position: absolute;
     left: 192px;
     bottom: 8px;
-    width: 190px;
+    width: min(190px, calc(100vw - 200px));
     overflow-y: auto;
   }
 
+  .leftward .context-menu { left: auto; right: 8px; }
+  .leftward .context-submenu { left: auto; right: 192px; }
+  .leftward .menu-chevron { transform: rotate(180deg); }
+
   .context-submenu.playback,
-  .context-submenu.recording {
-    width: 260px;
+  .context-submenu.recording,
+  .context-submenu.shortcut {
+    width: min(260px, calc(100vw - 200px));
   }
+
+  .shortcut-settings { padding: 6px; color: inherit; font-size: 13px; }
+  .shortcut-enable { display: flex; align-items: center; gap: 8px; font-size: 14px; }
+  .shortcut-hint { margin: 8px 0; opacity: 0.8; line-height: 1.45; }
+  .shortcut-field { display: flex; align-items: center; justify-content: space-between; margin: 8px 0; gap: 8px; }
+  .shortcut-field select { width: 154px; padding: 5px; font: inherit; color: inherit; background: transparent; border: 1px solid #8888; border-radius: 4px; }
+  .shortcut-save { width: 100%; padding: 6px; font: inherit; color: inherit; background: #8882; border: 1px solid #8888; border-radius: 4px; }
+  .shortcut-settings input { accent-color: #0078d4; }
+  :global(select option) { color: #222; background: #fff; }
 
   .context-submenu::-webkit-scrollbar {
     width: 8px;

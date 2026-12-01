@@ -117,8 +117,10 @@ fn enumerate_monitors() -> Result<Vec<Monitor>, String> {
         let number = display_number(&device_name);
         let mut devices = Vec::new();
         for index in 0.. {
-            let mut device = DISPLAY_DEVICEW::default();
-            device.cb = size_of::<DISPLAY_DEVICEW>() as u32;
+            let mut device = DISPLAY_DEVICEW {
+                cb: size_of::<DISPLAY_DEVICEW>() as u32,
+                ..Default::default()
+            };
             if !unsafe {
                 EnumDisplayDevicesW(
                     PCWSTR(info.szDevice.as_ptr()),
@@ -283,7 +285,9 @@ fn read_monitors() -> Result<Vec<MonitorBrightness>, String> {
     }
     let mut wmi_monitors = wmi::read_monitors();
     for monitor in &mut monitors {
-        let data = wmi_monitors.remove(&monitor.instance_id).unwrap_or_default();
+        let data = wmi_monitors
+            .remove(&monitor.instance_id)
+            .unwrap_or_default();
         monitor.info.brightness = data.brightness.or_else(|| read_ddc_brightness(monitor));
         if let Some(name) = data.name {
             monitor.info.name = name;

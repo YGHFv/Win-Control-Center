@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "win-control-center",
-  "version": "1.5.3",
+  "version": "1.6.0",
   "identifier": "com.yghf.win-control-center",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -27,7 +27,8 @@
       }
     ],
     "security": {
-      "csp": null
+      "csp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'self'",
+      "devCsp": "default-src 'self'; connect-src 'self' ipc: http://ipc.localhost http://localhost:1420 ws://localhost:1420; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-eval'; object-src 'none'"
     }
   },
   "bundle": {
@@ -46,10 +47,18 @@
     ],
     "windows": {
       "nsis": {
-        "languages": ["SimpChinese", "TradChinese", "English"]
+        "languages": [
+          "SimpChinese",
+          "TradChinese",
+          "English"
+        ]
       },
       "wix": {
-        "language": ["zh-CN", "zh-TW", "en-US"]
+        "language": [
+          "zh-CN",
+          "zh-TW",
+          "en-US"
+        ]
       }
     }
   }

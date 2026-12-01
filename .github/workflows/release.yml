@@ -6,7 +6,10 @@ on:
   workflow_dispatch:
 
 jobs:
+  check:
+    uses: ./.github/workflows/check.yml
   release:
+    needs: check
     permissions:
       contents: write
     strategy:
@@ -33,6 +36,22 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Read release notes and validate version
+        id: notes
+        shell: pwsh
+        run: |
+          $version = (Get-Content -Raw package.json | ConvertFrom-Json).version
+          if ($env:GITHUB_REF -ne "refs/tags/v$version") {
+            throw "Run this release workflow on the v$version tag."
+          }
+          $tauriVersion = (Get-Content -Raw src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          if ($tauriVersion -ne $version) { throw "Frontend and Tauri versions differ." }
+          $body = Get-Content -Raw -Encoding utf8 "docs/releases/v$version.md"
+          $delimiter = "NOTES_$([guid]::NewGuid().ToString('N'))"
+          "body<<$delimiter" >> $env:GITHUB_OUTPUT
+          $body >> $env:GITHUB_OUTPUT
+          $delimiter >> $env:GITHUB_OUTPUT
+
       - name: Build Tauri App
         uses: tauri-apps/tauri-action@v0
         env:
@@ -40,6 +59,6 @@ jobs:
         with:
           tagName: ${{ github.ref_name }}
           releaseName: "Win Control Center ${{ github.ref_name }}"
-          releaseBody: "See the assets to download this version and install."
+          releaseBody: ${{ steps.notes.outputs.body }}
           releaseDraft: false
           prerelease: false
