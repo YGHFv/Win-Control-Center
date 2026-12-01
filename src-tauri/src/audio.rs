@@ -633,7 +633,7 @@ fn get_icon_as_base64(path: &str) -> String {
                     let _ = DeleteDC(hdc_mem);
                     let _ = windows::Win32::Graphics::Gdi::ReleaseDC(None, hdc_screen);
                     if ret > 0 {
-                        for chunk in buffer.chunks_exact_mut(4) {
+                        for chunk in buffer.as_chunks_mut::<4>().0 {
                             chunk.swap(0, 2);
                         }
                         let mut png_data = Vec::new();
